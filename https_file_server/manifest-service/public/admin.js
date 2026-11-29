@@ -464,9 +464,14 @@ function showPushTargetDialog(title, confirmLabel, onConfirm, { showBackup = fal
     <div style="border:1px solid rgba(232,124,42,0.35);border-radius:6px;padding:8px 10px">
       <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;user-select:none">
         <input type="checkbox" id="pt-force" style="width:14px;height:14px;cursor:pointer">
-        <span><strong style="color:var(--warn)">Force</strong> — bypass device model check.
-        Use only for cross-model migrations where devices should accept firmware for a different model.</span>
+        <span><strong style="color:var(--warn)">Force</strong> — bypass the device model check.
+        Use to convert a unit to another model (e.g. after swapping its LED board).
+        The MCU platform check always applies and cannot be forced.</span>
       </label>
+      <p id="pt-force-warn" style="display:none;font-size:12px;color:var(--warn);margin:6px 0 0">
+        ⚠ Forced to a group or broadcast: <strong>every</strong> online device reached will flash this
+        firmware, whatever model it is. Select the specific devices to convert instead.
+      </p>
     </div>` : '';
 
   const targetModelsHtml = showForce ? `
@@ -552,6 +557,14 @@ function showPushTargetDialog(title, confirmLabel, onConfirm, { showBackup = fal
 
   // Show target models field only when force is enabled
   const forceChk       = box.querySelector('#pt-force');
+  const forceWarn      = box.querySelector('#pt-force-warn');
+  const updateForceWarn = () => {
+    if (!forceChk || !forceWarn) return;
+    const m = box.querySelector('input[name="pt-radio"]:checked')?.value;
+    forceWarn.style.display = (forceChk.checked && m !== 'selected') ? '' : 'none';
+  };
+  if (forceChk) forceChk.addEventListener('change', updateForceWarn);
+  box.querySelectorAll('input[name="pt-radio"]').forEach(r => r.addEventListener('change', updateForceWarn));
   const targetWrap     = box.querySelector('#pt-target-models-wrap');
   if (forceChk && targetWrap) {
     forceChk.addEventListener('change', () => {
@@ -616,19 +629,33 @@ function makeFirmwarePushBtn(f) {
           }),
         });
         const data = await res.json();
-        toast(`Pushed ${f.name} → ${data.topic}`, 'success');
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        const skippedMsg = data.skipped?.length
+          ? ` — skipped ${data.skipped.length} device(s) on another MCU platform` : '';
+        toast(`Pushed ${f.name} → ${data.topic}${skippedMsg}`, data.skipped?.length ? 'warn' : 'success');
       } catch (err) { toast(`Push failed: ${err.message || 'unknown error'}`, 'error'); }
     }, { showBackup: true, showForce: true, showLedProgress: true, defaultTargetModels: defaultModels });
   });
   return [btn];
 }
 
+// Model badge + MCU platform tag.  Devices that don't report a platform
+// predate `plt` (firmware < 1.3.4) and are all Teensy 4.1.
+function fmtModelCell(d) {
+  if (!d.model) return '<span class="text-muted">—</span>';
+  const plt = d.platform || 'teensy41';
+  return `<span class="model-badge">${d.model}</span><span class="platform-tag" title="MCU platform${d.platform ? '' : ' (assumed — firmware does not report it)'}">${plt}</span>`;
+}
+
 function fmtFirmwareName(f) {
   const models = Array.isArray(f.targetModels) ? f.targetModels : [];
   const badges = models.length
-    ? models.map(m => `<span class="model-badge">${m}</span>`).join('')
+    ? models.map(m => `<span class="model-badge" title="Intended model (LED board)">${m}</span>`).join('')
     : `<span class="model-badge model-badge-untagged">⚠ untagged</span>`;
-  return `${f.name} ${badges}`;
+  const plt = f.platform
+    ? `<span class="platform-tag" title="MCU platform — only devices on this platform can run it">${f.platform}</span>`
+    : `<span class="platform-tag platform-tag-unknown" title="MCU platform not detected">? platform</span>`;
+  return `${f.name} ${badges}${plt}`;
 }
 
 async function loadFirmware() {
@@ -1649,7 +1676,7 @@ function _renderDevices(list) {
     const temp    = _formatDeviceTemp(dev.temp);
     const nodeStr = sanitizeNode(dev.node);
     const node    = nodeStr || '<span class="text-muted">—</span>';
-    const model   = dev.model   ? `<span class="model-badge">${dev.model}</span>` : '<span class="text-muted">—</span>';
+    const model   = fmtModelCell(dev);
     const version = dev.version || '<span class="text-muted">—</span>';
 
     tr.innerHTML = `
@@ -1717,7 +1744,7 @@ function _insertDeviceRow(d) {
   tr.dataset.devId = d.id;
   const dot     = '<span class="device-dot device-dot--online" title="Online"></span>';
   const temp    = _formatDeviceTemp(d.temp);
-  const model   = d.model   ? `<span class="model-badge">${d.model}</span>` : '<span class="text-muted">—</span>';
+  const model   = fmtModelCell(d);
   const version = d.version || '<span class="text-muted">—</span>';
   const nodeStr = sanitizeNode(d.node);
   const node    = nodeStr    || '<span class="text-muted">—</span>';
@@ -1759,7 +1786,7 @@ function onDeviceState(d) {
     const dot     = '<span class="device-dot device-dot--online" title="Online"></span>';
     const dotCell = existing.cells[1];
     if (dotCell) dotCell.innerHTML = dot;
-    if (existing.cells[2] && d.model)   existing.cells[2].innerHTML   = `<span class="model-badge">${d.model}</span>`;
+    if (existing.cells[2] && d.model)   existing.cells[2].innerHTML   = fmtModelCell(d);
     if (existing.cells[3] && d.version) existing.cells[3].textContent = d.version;
     if (existing.cells[5] && d.ip)      existing.cells[5].textContent = d.ip;
     // Always rewrite the cpu cell so temp refreshes on each $state; d.temp
@@ -2135,7 +2162,7 @@ function onDeviceConnect(d) {
   const tbody = document.getElementById('activity-tbody');
   const tr = document.createElement('tr');
   tr.id = `dl-${d.sessionId}`;
-  const modelBadge = d.model ? `<span class="model-badge">${d.model}</span>` : '<span class="text-muted">—</span>';
+  const modelBadge = fmtModelCell(d);
   tr.innerHTML = `
     <td class="activity-ip">${d.ip}</td>
     <td class="activity-model">${modelBadge}</td>

@@ -414,6 +414,19 @@ body {
   background: rgba(120,120,120,0.12);
   color: var(--text-muted);
 }
+.platform-tag {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  vertical-align: middle;
+}
+.platform-tag-unknown { color: var(--warn); border-color: var(--warn); }
+
 
 /* ── Reports table ── */
 .reports-table {
@@ -789,6 +802,7 @@ body {
 
 .toast-success { border-color: rgba(39,174,96,0.4);  color: #2ecc71; }
 .toast-error   { border-color: rgba(192,57,43,0.4);  color: #e74c3c; }
+.toast-warn    { border-color: rgba(232,124,42,0.4); color: #e87c2a; }
 .toast-info    { border-color: rgba(9,116,121,0.5);  color: var(--accent-bright); }
 
 @keyframes toast-in {
