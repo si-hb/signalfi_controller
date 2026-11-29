@@ -207,6 +207,8 @@ function connectMqtt() {
           version:   payload.ver || payload.version || payload.firmwareVersion || prev.version,
           node,
           model:     (incomingModel !== undefined && incomingModel !== '') ? incomingModel : prev.model,
+          // MCU platform (firmware ≥ 1.3.4 reports `plt`); null = legacy Teensy 4.1
+          platform:  payload.plt || payload.platform || prev.platform || null,
           lastState: payload.sta || payload.status || prev.lastState,
           temp:      (typeof incomingTemp === 'number') ? incomingTemp : prev.temp,
         };
@@ -218,6 +220,7 @@ function connectMqtt() {
           version: updated.version,
           node:    updated.node,
           model:   updated.model,
+          platform: updated.platform,
           temp:    updated.temp,
           online:  true,
         });
@@ -397,6 +400,20 @@ const FLASHER_TARGET_IDS = {
   fw_teensyMM: 'Teensy MicroMod',
 };
 const REQUIRED_FLASHER_TARGET = 'fw_teensy41';
+
+// MCU platform id per FlasherX target — the value devices report as `plt` in
+// $state and compare against manifest firmware.platform.  A platform (MCU)
+// mismatch is never a legitimate push; a model (LED board) mismatch is
+// (forced conversions), so the two are guarded separately.
+const PLATFORM_OF_TARGET = {
+  fw_teensy35: 'teensy35',
+  fw_teensy36: 'teensy36',
+  fw_teensy40: 'teensy40',
+  fw_teensy41: 'teensy41',
+  fw_teensyMM: 'teensyMM',
+};
+// Devices that predate `plt` reporting are all Teensy 4.1.
+const LEGACY_DEVICE_PLATFORM = 'teensy41';
 
 // Parse an Intel HEX file into one concatenated Buffer of its data-record
 // payloads (record type 0x00).  Addresses are ignored — FlasherX's check is
@@ -876,6 +893,7 @@ function listDevices() {
       version: info.version || null,
       node:    info.node    || null,
       model:   info.model   || null,
+      platform: info.platform || null,
       temp:    (typeof info.temp === 'number') ? info.temp : null,
       online:  true,
       lastSeen: ts,
@@ -991,18 +1009,52 @@ function hashesFor(fp, size, mtime) {
   return entry;
 }
 
+// Firmware sidecar (<file>.meta.json): { targetModels, platform, uploadedAt }.
+// `platform` is detected from the image (FlasherX target ID) and backfilled
+// into older sidecars on first read, so every listed file shows its platform.
+function readFirmwareMeta(fp) {
+  const metaPath = fp + '.meta.json';
+  let meta = {};
+  if (fs.existsSync(metaPath)) {
+    try { meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) || {}; } catch (_) { meta = {}; }
+  }
+  if (!meta.platform && fs.existsSync(fp)) {
+    const tgt = verifyFirmwareTarget(fp);
+    const found = tgt.ok ? tgt.target : tgt.foundTarget;
+    const platform = (found && PLATFORM_OF_TARGET[found]) || null;
+    if (platform) {
+      meta.platform = platform;
+      try { fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2)); } catch (_) {}
+    }
+  }
+  if (!Array.isArray(meta.targetModels)) meta.targetModels = [];
+  return meta;
+}
+
 function listFirmware() {
   return listDir(FIRMWARE_ROOT, '.hex').map(f => {
-    const fp       = path.join(FIRMWARE_ROOT, f.name);
-    const metaPath = fp + '.meta.json';
-    let targetModels = [];
-    if (fs.existsSync(metaPath)) {
-      try { targetModels = JSON.parse(fs.readFileSync(metaPath, 'utf8')).targetModels || []; }
-      catch (_) {}
-    }
+    const fp   = path.join(FIRMWARE_ROOT, f.name);
+    const meta = readFirmwareMeta(fp);
     const h = hashesFor(fp, f.size, f.mtime);
-    return { ...f, crc32: h.crc32, sha256: h.sha256, targetModels };
+    return { ...f, crc32: h.crc32, sha256: h.sha256,
+             targetModels: meta.targetModels, platform: meta.platform || null };
   });
+}
+
+// Platform of the firmware a manifest points at (by firmware.url basename).
+function manifestFirmwarePlatform(manifest) {
+  const url = manifest?.firmware?.url;
+  if (!url) return null;
+  const name = path.basename(String(url).split('?')[0]);
+  if (!safeFilename(name)) return null;
+  const fp = path.join(FIRMWARE_ROOT, name);
+  if (!fs.existsSync(fp)) return null;
+  return readFirmwareMeta(fp).platform || null;
+}
+
+// Platform a device runs on: reported `plt`, else legacy Teensy 4.1.
+function devicePlatform(id) {
+  return deviceInfo.get(id)?.platform || LEGACY_DEVICE_PLATFORM;
 }
 
 app.get('/ota/admin/api/files/firmware', (_req, res) => {
@@ -1168,16 +1220,18 @@ app.post('/ota/admin/api/files/firmware', firmwareUpload.single('file'), (req, r
   try {
     fs.writeFileSync(metaPath, JSON.stringify({
       targetModels,
+      platform: PLATFORM_OF_TARGET[tgt.target] || null,
       uploadedAt: new Date().toISOString(),
     }, null, 2));
   } catch (err) {
     console.warn(`[admin] failed to write firmware sidecar: ${err.message}`);
   }
 
-  console.log(`[admin] firmware uploaded: ${req.file.originalname} (${req.file.size} B, crc32: ${crc32}, targetModels: ${JSON.stringify(targetModels)})`);
+  const platform = PLATFORM_OF_TARGET[tgt.target] || null;
+  console.log(`[admin] firmware uploaded: ${req.file.originalname} (${req.file.size} B, crc32: ${crc32}, targetModels: ${JSON.stringify(targetModels)}, platform: ${platform})`);
   invalidateDirCache(FIRMWARE_ROOT);
-  sseEmit('firmware-updated', { name: req.file.originalname, size: req.file.size, crc32, targetModels });
-  res.json({ name: req.file.originalname, size: req.file.size, crc32, sha256, targetModels });
+  sseEmit('firmware-updated', { name: req.file.originalname, size: req.file.size, crc32, targetModels, platform });
+  res.json({ name: req.file.originalname, size: req.file.size, crc32, sha256, targetModels, platform });
 });
 
 app.post('/ota/admin/api/files/audio', audioUpload.single('file'), async (req, res) => {
@@ -1274,6 +1328,10 @@ function makeDeleteRoute(root) {
     if (!fs.existsSync(fp)) return res.status(404).json({ error: 'not found' });
     try {
       fs.unlinkSync(fp);
+      // Firmware sidecar (<file>.meta.json) goes with its .hex
+      if (root === FIRMWARE_ROOT && fs.existsSync(fp + '.meta.json')) {
+        try { fs.unlinkSync(fp + '.meta.json'); } catch (_) {}
+      }
       invalidateDirCache(root);
       console.log(`[admin] deleted: ${fp}`);
       res.json({ deleted: filename });
@@ -1645,7 +1703,13 @@ app.post('/ota/admin/api/ota/push', (req, res) => {
 //
 // The same manifest payload is published to every resolved topic.
 
-function resolvePublishTargets(deviceIds) {
+function resolvePublishTargets(deviceIds, { exact = false } = {}) {
+  // exact: one topic per selected device, never collapsed into a group or
+  // broadcast topic.  Used for forced firmware pushes — a collapsed topic
+  // also reaches devices nobody selected (e.g. ones that came online after
+  // the selection was made, or share a node path).
+  if (exact) return [...new Set(deviceIds)].map(mac => `${MQTT_PREFIX}/${mac}/$action`);
+
   const cutoff   = Date.now() - DEVICE_TIMEOUT_MS;
   const selSet   = new Set(deviceIds);
 
@@ -1710,6 +1774,27 @@ app.post('/ota/admin/api/ota/push-firmware', (req, res) => {
   if (!fs.existsSync(fwPath))
     return res.status(400).json({ error: `firmware file not found: ${firmwareFile}` });
 
+  // Platform guard.  Model (LED board) is never enforced here — converting a
+  // unit to another model is a supported, forced push.  Platform (MCU) is:
+  // selected devices on another platform are skipped, and the manifest
+  // carries firmware.platform so devices reached by group/broadcast topics
+  // refuse it themselves (firmware ≥ 1.3.4; FlasherX FLASH_ID check below that).
+  const fwPlatform = readFirmwareMeta(fwPath).platform || null;
+  if (!fwPlatform)
+    return res.status(400).json({ error: `cannot determine MCU platform of ${firmwareFile}` });
+  let targetIds = Array.isArray(deviceIds) ? deviceIds : [];
+  const skipped = [];
+  if (!broadcast && targetIds.length) {
+    targetIds = targetIds.filter(id => {
+      const plt = devicePlatform(id);
+      if (plt === fwPlatform) return true;
+      skipped.push({ id, platform: plt, reason: `platform mismatch (device ${plt}, firmware ${fwPlatform})` });
+      return false;
+    });
+    if (!targetIds.length)
+      return res.status(400).json({ error: 'no selected device matches the firmware platform', firmwarePlatform: fwPlatform, skipped });
+  }
+
   // Derive version and model from filename: SSH-100-1.3.0.hex → {model:'SSH-100', version:'1.3.0'}
   // Also handles legacy fw-1.3.0.hex and scout-1.0.0.hex patterns.
   const prefixMatch = firmwareFile.match(/^(.*?)-(\d+\.\d+\.\d+)/);
@@ -1767,6 +1852,8 @@ app.post('/ota/admin/api/ota/push-firmware', (req, res) => {
         // force=true bypasses the device-side version guard (same-version skip).
         // Distinct from the MQTT payload force which bypasses the model check.
         force:  force ? true : undefined,
+        // MCU platform — devices refuse a mismatch (not overridable by force)
+        platform: fwPlatform,
       },
     };
 
@@ -1774,8 +1861,8 @@ app.post('/ota/admin/api/ota/push-firmware', (req, res) => {
 
     const topics = broadcast
       ? [`${MQTT_PREFIX}/$broadcast/$action`]
-      : deviceIds?.length
-        ? resolvePublishTargets(deviceIds)
+      : targetIds.length
+        ? resolvePublishTargets(targetIds, { exact: !!force })
         : [`${MQTT_PREFIX}/$group/${nodePath}/$action`];
 
     // Build the list of model IDs to broadcast as mdl in the trigger.
@@ -1789,7 +1876,7 @@ app.post('/ota/admin/api/ota/push-firmware', (req, res) => {
     for (const topic of topics) {
       for (const mdl of models) {
         mqttPublish(topic, JSON.stringify({
-          act: 'frm', mdl, mid: manifestId, url: `/ota/v1/manifest`, token: tokenHex,
+          act: 'frm', mdl, plt: fwPlatform, mid: manifestId, url: `/ota/v1/manifest`, token: tokenHex,
           ...(force ? { force: true } : {}),
         }), false);
       }
@@ -1811,7 +1898,8 @@ app.post('/ota/admin/api/ota/push-firmware', (req, res) => {
     });
     pushManifests.set(tokenHex, { manifestId, category: 'firmware', version, files: [firmwareFile] });
 
-    res.json({ published: true, topic: topicSummary, topics, version, manifest });
+    res.json({ published: true, topic: topicSummary, topics, version, platform: fwPlatform,
+               ...(skipped.length ? { skipped } : {}), manifest });
   } catch (err) {
     console.error(`[admin] push-firmware error: ${err.message}`);
     res.status(500).json({ error: err.message });
@@ -1923,6 +2011,13 @@ app.post('/ota/admin/api/ota/push-files', (req, res) => {
 
 app.post('/ota/admin/api/upload', adminAuth, firmwareUpload.single('file'), (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'no .hex file received' });
+
+  // Same image check as the admin upload — CI builds must target a known platform
+  const tgt = verifyFirmwareTarget(req.file.path);
+  if (!tgt.ok) {
+    try { fs.unlinkSync(req.file.path); } catch (_) {}
+    return res.status(400).json({ error: tgt.reason, foundTarget: tgt.foundTarget || null });
+  }
 
   const crc32val = fileCrc32(req.file.path);
   const sha256   = fileSha256(req.file.path);
@@ -2346,6 +2441,13 @@ app.get('/ota/v1/manifest', (req, res) => {
 
   const { compatibleFrom: _strip, _draft, ...response } = manifest;
   response.modelId = resolvedModelId;
+  // Every device pulls its manifest here, whichever route built it (push,
+  // push-firmware, CI upload, saved draft) — stamp the firmware's MCU platform
+  // so the device-side platform guard always has it.
+  if (response.firmware && typeof response.firmware === 'object' && !response.firmware.platform) {
+    const plt = manifestFirmwarePlatform(response);
+    if (plt) response.firmware = { ...response.firmware, platform: plt };
+  }
   res.json(response);
 });
 
